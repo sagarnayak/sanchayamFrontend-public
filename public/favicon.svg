@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <defs>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#E8B84B"/>
+      <stop offset="100%" stop-color="#B8832A"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Background — full square, no rounding (browser tab clips it) -->
+  <rect width="32" height="32" fill="#0D1117"/>
+
+  <!-- 4 rising bars, thicker and simplified for small sizes -->
+  <rect x="3"  y="22" width="5" height="6"  rx="1.5" fill="url(#gold)" opacity="0.5"/>
+  <rect x="10" y="16" width="5" height="12" rx="1.5" fill="url(#gold)" opacity="0.68"/>
+  <rect x="17" y="10" width="5" height="18" rx="1.5" fill="url(#gold)" opacity="0.85"/>
+  <rect x="24" y="4"  width="5" height="24" rx="1.5" fill="url(#gold)"/>
+
+  <!-- Growth curve — slightly thicker stroke so it survives at 16px -->
+  <path d="M5.5,22 Q12,16 19.5,10 T26.5,4"
+        stroke="#E8B84B"
+        stroke-width="1.5"
+        fill="none"
+        stroke-linecap="round"/>
+</svg>
