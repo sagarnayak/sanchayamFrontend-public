@@ -4,6 +4,8 @@ React + Vite frontend for the Sanchayam multi-asset portfolio tracker.
 
 **Backend repo:** [github.com/sagarnayak/sanchayamBackend-public](https://github.com/sagarnayak/sanchayamBackend-public)
 
+**Blog series:** [How Sanchayam was built](https://blog.hardcodeconsulting.tech/post/sanchayam-intro/) - 10 posts covering the asset schema, auth, FX service, price feed, FIFO P&L, XIRR, snapshots, corporate actions, and deployment.
+
 ---
 
 ## Stack
