@@ -9,9 +9,10 @@ interface Props {
   placeholder?: string
   required?: boolean
   disabled?: boolean
+  allowFreeInput?: boolean
 }
 
-export default function SearchSelect({ value, onChange, options, placeholder = 'Select...', required, disabled }: Props) {
+export default function SearchSelect({ value, onChange, options, placeholder = 'Select...', required, disabled, allowFreeInput }: Props) {
   const [open, setOpen]             = useState(false)
   const [search, setSearch]         = useState('')
   const [highlighted, setHighlighted] = useState(0)
@@ -20,6 +21,7 @@ export default function SearchSelect({ value, onChange, options, placeholder = '
 
   const selected = options.find(o => o.value === value)
   const filtered = options.filter(o => o.label.toLowerCase().includes(search.toLowerCase()))
+  const showFreeOption = allowFreeInput && search.trim() && !filtered.some(o => o.label.toLowerCase() === search.toLowerCase())
 
   useEffect(() => {
     if (open) {
@@ -37,13 +39,22 @@ export default function SearchSelect({ value, onChange, options, placeholder = '
     return () => document.removeEventListener('mousedown', onMouseDown)
   }, [])
 
+  const allOptions = showFreeOption
+    ? [{ value: search.trim(), label: `Use: "${search.trim()}"` }, ...filtered]
+    : filtered
+
   function onKeyDown(e: React.KeyboardEvent) {
-    if (e.key === 'ArrowDown') { e.preventDefault(); setHighlighted(h => Math.min(h + 1, filtered.length - 1)) }
+    if (e.key === 'ArrowDown') { e.preventDefault(); setHighlighted(h => Math.min(h + 1, allOptions.length - 1)) }
     if (e.key === 'ArrowUp')   { e.preventDefault(); setHighlighted(h => Math.max(h - 1, 0)) }
-    if (e.key === 'Enter' && filtered[highlighted]) {
+    if (e.key === 'Enter') {
       e.preventDefault()
-      onChange(filtered[highlighted].value)
-      setOpen(false)
+      if (allOptions[highlighted]) {
+        onChange(allOptions[highlighted].value)
+        setOpen(false)
+      } else if (allowFreeInput && search.trim()) {
+        onChange(search.trim())
+        setOpen(false)
+      }
     }
     if (e.key === 'Escape') setOpen(false)
   }
@@ -57,7 +68,7 @@ export default function SearchSelect({ value, onChange, options, placeholder = '
         onClick={() => !disabled && setOpen(o => !o)}
       >
         <span style={{ flex: 1, textAlign: 'left', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {selected?.label ?? placeholder}
+          {selected?.label ?? (value || placeholder)}
         </span>
         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ flexShrink: 0, transform: open ? 'rotate(180deg)' : 'none', transition: 'transform 0.15s' }}>
           <polyline points="6 9 12 15 18 9"/>
@@ -70,22 +81,27 @@ export default function SearchSelect({ value, onChange, options, placeholder = '
             <input
               ref={searchRef}
               value={search}
-              onChange={e => { setSearch(e.target.value); setHighlighted(0) }}
+              onChange={e => {
+                setSearch(e.target.value)
+                setHighlighted(0)
+                if (allowFreeInput) onChange(e.target.value)
+              }}
               onKeyDown={onKeyDown}
               placeholder="Type to search..."
               style={S.searchInput}
             />
           </div>
           <div style={S.list}>
-            {filtered.length === 0 ? (
-              <div style={S.empty}>No options</div>
-            ) : filtered.map((opt, i) => (
+            {allOptions.length === 0 ? (
+              <div style={S.empty}>{allowFreeInput ? 'Type to add' : 'No options'}</div>
+            ) : allOptions.map((opt, i) => (
               <div
                 key={opt.value}
                 style={{
                   ...S.option,
                   background: i === highlighted ? '#1E2733' : opt.value === value ? 'rgba(201,151,58,0.08)' : 'transparent',
-                  color: opt.value === value ? '#C9973A' : '#E8E8E8',
+                  color: i === 0 && showFreeOption ? '#6B7A90' : opt.value === value ? '#C9973A' : '#E8E8E8',
+                  fontStyle: i === 0 && showFreeOption ? 'italic' : 'normal',
                 }}
                 onMouseEnter={() => setHighlighted(i)}
                 onMouseDown={() => { onChange(opt.value); setOpen(false) }}

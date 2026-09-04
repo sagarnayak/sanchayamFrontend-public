@@ -10,7 +10,7 @@ import {
   readFamilyLiveSummaryCache, writeFamilyLiveSummaryCache,
   readTTL, writeTTL,
 } from '../lib/holdingsCache'
-import { computeReturn, trimLotsToCurrentPosition } from '../lib/finance'
+import { computeReturn, trimLotsToCurrentPosition, netQtyHeld } from '../lib/finance'
 
 // ---- Types ----
 
@@ -77,8 +77,8 @@ const CATEGORY_LABEL: Record<string, string> = {
   bank_balance:       'Bank Balances',
 }
 
-type Range = '1M' | '3M' | '1Y' | '5Y' | '10Y' | 'MAX'
-const RANGES: Range[] = ['1M', '3M', '1Y', '5Y', '10Y', 'MAX']
+type Range = '1M' | '3M' | '6M' | '1Y' | '5Y' | '10Y' | 'MAX'
+const RANGES: Range[] = ['1M', '3M', '6M', '1Y', '5Y', '10Y', 'MAX']
 
 type TableData = { columns: string[]; rows: (string | null)[][] }
 type ChartSeries = { name: string; data: { x: number; y: number | null }[] }
@@ -129,7 +129,7 @@ function computeEMA(points: { x: number; y: number }[], period: number): { x: nu
 
 function filterByRange(snapshots: Snapshot[], range: Range): Snapshot[] {
   if (range === 'MAX' || snapshots.length === 0) return snapshots
-  const days: Record<Range, number> = { '1M': 30, '3M': 90, '1Y': 365, '5Y': 1825, '10Y': 3650, 'MAX': 0 }
+  const days: Record<Range, number> = { '1M': 30, '3M': 90, '6M': 180, '1Y': 365, '5Y': 1825, '10Y': 3650, 'MAX': 0 }
   // Anchor to the most recent snapshot, not today - so ranges work on historical-only portfolios
   const anchor = new Date(snapshots[snapshots.length - 1].snapshot_date).getTime()
   const cutoff = new Date(anchor - days[range] * 86_400_000)
@@ -388,20 +388,21 @@ export default function Portfolio() {
 
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const openBuys = lots.filter((l: any) => l.transaction_type === 'buy' && parseFloat(l.remaining_quantity ?? '0') > 0)
-        let qtyHeld = 0, costBasisMinor = 0
+        let costBasisMinor = 0
         for (const lot of openBuys) {
           const rem = parseFloat(lot.remaining_quantity ?? '0')
-          qtyHeld += rem
           costBasisMinor += rem * parseFloat(lot.price_per_unit)
         }
+        // Buys minus sells, so an over-sold holding reads negative instead of clamping to zero.
+        const qtyHeld = netQtyHeld(lots)
         const costBasisMajor = costBasisMinor / divisor
 
         let currentValueMajor: number | null = null
-        if (h.update_mode === 'api' && qtyHeld > 0) {
+        if (h.update_mode === 'api' && qtyHeld !== 0) {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const ps = prices.find((p: any) => p.asset_id === h.asset_id)
           if (ps?.price) currentValueMajor = qtyHeld * parseFloat(ps.price)
-        } else if (h.locked_unit_cost != null && qtyHeld > 0) {
+        } else if (h.locked_unit_cost != null && qtyHeld !== 0) {
           currentValueMajor = qtyHeld * h.locked_unit_cost
         } else if (h.update_mode === 'manual' && values.length > 0) {
           currentValueMajor = parseFloat(values[0].value) / divisor
@@ -564,18 +565,40 @@ export default function Portfolio() {
     return pcts
   }, [liveSummary])
 
-  // Net worth series + EMA(12)
-  const netWorthSeries = useMemo((): ApexOptions['series'] => {
-    if (filtered.length === 0) return []
+  // Net worth series + EMA(12), with a live point appended for today.
+  //
+  // Snapshots are captured by the Friday cron, so without this the chart stops at the last
+  // Friday and never shows what the portfolio is worth right now. liveSummary.aggregate
+  // .currentValue is already converted to base currency, so it drops straight in.
+  //
+  // Only appended when it is strictly newer than the last snapshot. On a Friday the cron has
+  // already run, and appending a second point for the same day would put two points on one
+  // date and let the EMA count it twice.
+  const { netWorthSeries, livePoint } = useMemo(() => {
+    if (filtered.length === 0) return { netWorthSeries: [] as ApexOptions['series'], livePoint: null as null | { x: number; y: number } }
     const points = filtered.map(s => ({
       x: new Date(s.snapshot_date).getTime(),
       y: parseFloat(snapshotTotal(s, fxRates, currencyDecimals, baseCurrency).toFixed(2)),
     }))
-    return [
-      { name: 'Net Worth', data: points },
-      { name: 'EMA (12)', data: computeEMA(points, 12) },
-    ]
-  }, [filtered, fxRates, currencyDecimals, baseCurrency])
+
+    let live: { x: number; y: number } | null = null
+    const agg = liveSummary?.aggregate
+    if (agg?.hasValue && agg.currentValue > 0 && liveSummary?.baseCurrency === baseCurrency) {
+      const now = Date.now()
+      if (now > points[points.length - 1].x) {
+        live = { x: now, y: parseFloat(agg.currentValue.toFixed(2)) }
+        points.push(live)
+      }
+    }
+
+    return {
+      netWorthSeries: [
+        { name: 'Net Worth', data: points },
+        { name: 'EMA (12)', data: computeEMA(points, 12) },
+      ] as ApexOptions['series'],
+      livePoint: live,
+    }
+  }, [filtered, fxRates, currencyDecimals, baseCurrency, liveSummary])
 
   // Category stacked series - sorted largest→smallest so biggest category is at the bottom of the stack
   const { categorySeries, categoryColors } = useMemo(() => {
@@ -921,7 +944,23 @@ export default function Portfolio() {
         formatter: (val: number) => fmtAxis(val, baseCurrency),
       },
     },
-  }), [baseCurrency, baseDec])
+    // The live point is today's value, not a recorded snapshot, so it is marked. Every other
+    // point on this line came from the Friday cron, and without the mark the chart silently
+    // mixes a value computed a moment ago into stored history.
+    //
+    // A point annotation rather than markers.discrete: ApexCharts skips the marker group
+    // entirely when the base size is 0, so a discrete entry never renders.
+    annotations: livePoint
+      ? { points: [{
+          x: livePoint.x, y: livePoint.y,
+          marker: { size: 5, fillColor: '#C9973A', strokeColor: '#0D1117', strokeWidth: 2 },
+          label: {
+            text: 'Live', borderColor: '#C9973A', offsetY: -6,
+            style: { background: '#C9973A', color: '#0D1117', fontSize: '10px', fontWeight: 600 },
+          },
+        }] }
+      : { points: [] },
+  }), [baseCurrency, baseDec, livePoint])
 
   const categoryOptions = useMemo((): ApexOptions => ({
     ...baseChartOptions(baseCurrency, baseDec),
@@ -1049,8 +1088,10 @@ export default function Portfolio() {
 
   return (
     <div style={{ padding: '32px 24px 48px', width: '100%', boxSizing: 'border-box', color: '#E8EAF0' }}>
-      {/* Header */}
-      <div style={{ display: 'flex', alignItems: 'flex-start', marginBottom: 24, gap: 12 }}>
+      {/* Header. Wraps so the controls drop below the title on a narrow screen: the block
+          beside it is flexShrink: 0, so without wrapping here the row keeps its max-content
+          width and the member filter and range selector sit off-screen entirely. */}
+      <div style={{ display: 'flex', alignItems: 'flex-start', marginBottom: 24, gap: 12, flexWrap: 'wrap' }}>
         <div style={{ flex: 1, minWidth: 0 }}>
           <h1 style={{ margin: 0, fontSize: 22, fontWeight: 600, color: '#E8EAF0' }}>
             {viewMode === 'family'
@@ -1063,7 +1104,11 @@ export default function Portfolio() {
             {liveSummary?.aggregate.hasValue ? numToWords(liveSummary.aggregate.currentValue, liveSummary.baseCurrency) : ''}
           </div>
         </div>
-        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12, flexShrink: 0, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+        {/* Must be allowed to shrink. With flexShrink: 0 this block kept its max-content
+            width of roughly 600px even once the header wrapped it onto its own line, so the
+            member filter and range selector still ran off a 375px screen. Shrinking lets its
+            own flexWrap take over and stack them instead. */}
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12, minWidth: 0, maxWidth: '100%', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
           {/* Member filter - only shown when connected to family members */}
           {members.length > 0 && (
             <div style={{ display: 'flex', gap: 4, background: '#161C26', borderRadius: 8, padding: 4, border: '1px solid #1E2836', flexWrap: 'wrap' }}>
@@ -1087,8 +1132,9 @@ export default function Portfolio() {
               ))}
             </div>
           )}
-          {/* Range selector - always rendered to prevent layout shift */}
-          <div style={{ display: 'flex', gap: 4, background: '#161C26', borderRadius: 8, padding: 4, border: '1px solid #1E2836', opacity: hasData ? 1 : 0.35 }}>
+          {/* Range selector - always rendered to prevent layout shift. Wraps like the member
+              filter beside it: seven options do not fit a 375px screen in one row. */}
+          <div style={{ display: 'flex', gap: 4, background: '#161C26', borderRadius: 8, padding: 4, border: '1px solid #1E2836', opacity: hasData ? 1 : 0.35, flexWrap: 'wrap' }}>
             {RANGES.map(r => (
               <button
                 key={r}

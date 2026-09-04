@@ -3,7 +3,8 @@ import { useEffect, useState } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import api from '../lib/api'
 import { readHoldingsCache } from '../lib/holdingsCache'
-import { humanize } from '../lib/format'
+import { humanize, fmtQty, fmtMajor, fmtDisplayDate } from '../lib/format'
+import { netQtyHeld } from '../lib/finance'
 import SearchSelect from '../components/SearchSelect'
 import DatePicker from '../components/DatePicker'
 
@@ -11,7 +12,7 @@ interface Holding {
   id: string; display_name: string; custom_name: string | null
   unit_label: string | null; currency: string; unit_type: string
   update_mode: string; cost_basis_mode: string; symbol: string | null
-  status: string; tags: string[]; remarks: string | null
+  data_type: string; status: string; tags: string[]; remarks: string | null
   currency_decimals: number
 }
 interface Lot {
@@ -99,6 +100,11 @@ export default function HoldingDetail() {
   const [savingVal, setSavingVal]     = useState(false)
   const [showValForm, setShowValForm] = useState(false)
 
+  const [seedForm, setSeedForm]         = useState({ target_balance: '', date: '', notes: '' })
+  const [seedError, setSeedError]       = useState<string | null>(null)
+  const [savingSeed, setSavingSeed]     = useState(false)
+  const [showSeedForm, setShowSeedForm] = useState(false)
+
   useEffect(() => {
     if (!id) return
     const hadCache = holding !== null
@@ -174,18 +180,47 @@ export default function HoldingDetail() {
     }
   }
 
+  async function submitSeed(e: React.FormEvent) {
+    e.preventDefault()
+    setSeedError(null)
+    setSavingSeed(true)
+    try {
+      await api.post(`/holdings/${id}/seed-balance`, {
+        target_balance: parseFloat(seedForm.target_balance),
+        date: seedForm.date,
+        notes: seedForm.notes || undefined,
+      })
+      const fresh = await api.get(`/holdings/${id}/lots`)
+      setLots(fresh.data.lots)
+      setSeedForm({ target_balance: '', date: '', notes: '' })
+      setShowSeedForm(false)
+    } catch (err: any) {
+      setSeedError(err?.response?.data?.error ?? 'Failed to set balance')
+    } finally {
+      setSavingSeed(false)
+    }
+  }
+
   if (loading) return <PageLoader />
   if (error || !holding) return <div style={S.empty}>{error ?? 'Holding not found'}</div>
 
-  const isFixed    = holding.cost_basis_mode === 'fixed'
-  const isManual   = holding.update_mode === 'manual'
-  const isFloating = holding.cost_basis_mode === 'floating'
-  const isSingle   = holding.unit_type === 'single'
-  const dec        = holding.currency_decimals
+  const isFixed       = holding.cost_basis_mode === 'fixed'
+  const isManual      = holding.update_mode === 'manual'
+  const isFloating    = holding.cost_basis_mode === 'floating'
+  const isSingle      = holding.unit_type === 'single'
+  const isBankBalance = holding.data_type === 'bank_balance'
+  const dec           = holding.currency_decimals
 
-  const netQty = lots
-    .filter(l => l.transaction_type === 'buy')
-    .reduce((sum, l) => sum + BigInt(Math.round(parseFloat(l.remaining_quantity ?? '0'))), 0n)
+  // Buys minus sells rather than the sum of buy-lot remainders. FIFO floors remainders at
+  // zero, so an over-sold holding would otherwise report a flat 0 instead of the deficit.
+  //
+  // Uses the shared helper rather than a local reduce. The previous version rounded every
+  // lot to a whole number before summing, so any holding with fractional quantities read
+  // differently here than on the Holdings list.
+  const netQty = netQtyHeld(lots)
+
+  // Bank balances are money and format like money; everything else is a unit count.
+  const netQtyLabel = isBankBalance ? fmtMajor(netQty, dec) : fmtQty(netQty)
 
   return (
     <div style={S.page}>
@@ -213,14 +248,60 @@ export default function HoldingDetail() {
               <div style={S.sectionTitle}>Transactions</div>
               {!isSingle && (
                 <div style={S.sectionSub}>
-                  Net position: {netQty.toString()} {holding.unit_label ?? 'units'}
+                  {isBankBalance
+                    ? `Current balance: ${holding.currency} ${netQtyLabel}`
+                    : `Net position: ${netQtyLabel} ${holding.unit_label ?? 'units'}`}
                 </div>
               )}
             </div>
-            <button style={S.btnPrimary} onClick={() => { setShowLotForm(s => !s); setLotError(null) }}>
-              {showLotForm ? 'Cancel' : '+ Record'}
-            </button>
+            <div style={{ display: 'flex', gap: 8 }}>
+              {isBankBalance && (
+                <button style={S.btnPrimary} onClick={() => { setShowSeedForm(s => !s); setSeedError(null); setShowLotForm(false) }}>
+                  {showSeedForm ? 'Cancel' : 'Set Balance'}
+                </button>
+              )}
+              <button style={S.btnSecondary} onClick={() => { setShowLotForm(s => !s); setLotError(null); setShowSeedForm(false) }}>
+                {showLotForm ? 'Cancel' : '+ Record'}
+              </button>
+            </div>
           </div>
+
+          {showSeedForm && isBankBalance && (
+            <form onSubmit={submitSeed} style={S.form}>
+              <div style={{ fontSize: 12, color: '#6B7A90', marginBottom: 14 }}>
+                Current balance: <strong style={{ color: '#E8E8E8' }}>{holding.currency} {netQtyLabel}</strong>
+              </div>
+              <div style={S.formGrid}>
+                <label style={S.label}>
+                  Set balance to ({holding.currency})
+                  <input style={S.input} type="number" step="1" min="0"
+                    value={seedForm.target_balance}
+                    onChange={e => setSeedForm(f => ({ ...f, target_balance: e.target.value }))}
+                    required placeholder="e.g. 4000" autoFocus />
+                </label>
+                <label style={S.label}>
+                  As of date
+                  <DatePicker
+                    value={seedForm.date}
+                    onChange={v => setSeedForm(f => ({ ...f, date: v }))}
+                    required
+                  />
+                </label>
+                <label style={S.label}>
+                  Notes <span style={{ color: '#4A4F5E', fontWeight: 400 }}>(optional)</span>
+                  <input style={S.input} value={seedForm.notes}
+                    onChange={e => setSeedForm(f => ({ ...f, notes: e.target.value }))}
+                    placeholder="e.g. grocery spree, misc" />
+                </label>
+              </div>
+              {seedError && <div style={S.formError}>{seedError}</div>}
+              <div style={{ marginTop: 14 }}>
+                <button type="submit" style={S.btnPrimary} disabled={savingSeed}>
+                  {savingSeed ? 'Saving...' : 'Set Balance'}
+                </button>
+              </div>
+            </form>
+          )}
 
           {showLotForm && (
             <form onSubmit={submitLot} style={S.form}>
@@ -292,7 +373,7 @@ export default function HoldingDetail() {
                 <tbody>
                   {lots.map(l => (
                     <tr key={l.id} style={S.tr}>
-                      <td style={S.td}>{l.transaction_date}</td>
+                      <td style={{ ...S.td, whiteSpace: 'nowrap' }}>{fmtDisplayDate(l.transaction_date)}</td>
                       <td style={S.td}>
                         <span style={{ color: l.transaction_type === 'buy' ? '#3CB371' : '#E05555', fontWeight: 600, fontSize: 12 }}>
                           {l.transaction_type.toUpperCase()}
@@ -317,8 +398,8 @@ export default function HoldingDetail() {
         </div>
       )}
 
-      {/* Value history - manual assets */}
-      {isManual && (
+      {/* Value history - manual assets (not bank_balance which uses lots) */}
+      {isManual && !isBankBalance && (
         <div style={S.section}>
           <div style={S.sectionHeader}>
             <div>
@@ -426,5 +507,6 @@ const S: Record<string, React.CSSProperties> = {
   input:         { background: '#0D1117', border: '1px solid #1E2733', borderRadius: 6, color: '#E8E8E8', fontSize: 13, padding: '8px 10px', fontFamily: 'inherit', outline: 'none' },
   formError:     { color: '#E05555', fontSize: 12, marginTop: 8 },
   btnPrimary:    { background: '#C9973A', border: 'none', borderRadius: 6, color: '#0D1117', fontSize: 13, fontWeight: 600, padding: '8px 18px', cursor: 'pointer', fontFamily: 'inherit' },
+  btnSecondary:  { background: 'transparent', border: '1px solid #1E2733', borderRadius: 6, color: '#B0B8C8', fontSize: 13, fontWeight: 500, padding: '8px 18px', cursor: 'pointer', fontFamily: 'inherit' },
   empty:         { padding: 40, color: '#6B7A90', fontSize: 13 },
 }

@@ -26,6 +26,7 @@ import Portfolio from './pages/Portfolio'
 import HoldingDetail from './pages/HoldingDetail'
 import AssetDetail from './pages/AssetDetail'
 import Connections from './pages/Connections'
+import Ledger from './pages/Ledger'
 import { cachedGet } from './lib/apiCache'
 import './index.css'
 
@@ -34,7 +35,7 @@ function AppRoutes() {
 
   useEffect(() => {
     cachedGet('/auth/setup-status', 60 * 60 * 1000).then(res => {
-      if (!res.data.setup_complete) navigate('/setup', { replace: true })
+      if (res.data.setup_complete === false) navigate('/setup', { replace: true })
     }).catch(() => {})
   }, [navigate])
 
@@ -70,6 +71,7 @@ function AppRoutes() {
           <Route path="/holdings" element={<ErrorBoundary label="Holdings"><Holdings /></ErrorBoundary>} />
           <Route path="/holdings/:id" element={<HoldingDetail />} />
           <Route path="/assets/:assetId" element={<AssetDetail />} />
+          <Route path="/ledger" element={<ErrorBoundary label="Ledger"><Ledger /></ErrorBoundary>} />
         </Route>
       </Route>
 

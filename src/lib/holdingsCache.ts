@@ -1,6 +1,6 @@
 // Bump CACHE_V whenever the shape of any cached value changes.
 // Readers that encounter a different version treat it as a cache miss.
-const CACHE_V = 1
+const CACHE_V = 2
 
 const KEY   = (uid: string) => `sch_h_${uid}`
 const P_KEY = (uid: string) => `sch_p_${uid}`

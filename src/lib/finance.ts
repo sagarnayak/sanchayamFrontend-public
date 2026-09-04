@@ -22,6 +22,24 @@ export function computeReturn(cashFlows: CashFlow[]): number | null {
   return raw
 }
 
+// Net units held: total bought minus total sold.
+//
+// Deliberately NOT the sum of buy lots' remaining_quantity. Those two agree for any funded
+// position, but FIFO floors remaining_quantity at zero, so an over-sold holding reports 0
+// held rather than a negative. That happens when a buy lot is deleted after later sells have
+// drawn from it - a duplicated deposit removed after the money was spent, say. Deriving from
+// the immutable quantities lets the deficit surface instead of being silently clamped away.
+export function netQtyHeld<T extends { transaction_type: unknown; quantity: unknown }>(lots: T[]): number {
+  let net = 0
+  for (const l of lots) {
+    const qty = parseFloat((l.quantity as string) ?? '0')
+    if (!Number.isFinite(qty)) continue
+    if (l.transaction_type === 'buy') net += qty
+    else if (l.transaction_type === 'sell') net -= qty
+  }
+  return net
+}
+
 // Detects the last full exit (running quantity = 0) and returns only lots after that point.
 export function trimLotsToCurrentPosition<T extends { transaction_type: unknown; quantity: unknown }>(lots: T[]): T[] {
   if (lots.length === 0) return lots

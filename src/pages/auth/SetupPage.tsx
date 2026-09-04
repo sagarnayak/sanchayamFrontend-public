@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import AuthLayout from '../../components/AuthLayout'
 import api from '../../lib/api'
+import { cachedGet, invalidateCache } from '../../lib/apiCache'
 import { useAuth } from '../../context/AuthContext'
 
 
@@ -17,8 +18,14 @@ export default function SetupPage() {
   const [loading, setLoading] = useState(false)
 
   useEffect(() => {
-    setChecking(false)
-  }, [])
+    cachedGet('/auth/setup-status', 60 * 60 * 1000).then(res => {
+      if (res.data.setup_complete === true) {
+        navigate('/login', { replace: true })
+      } else {
+        setChecking(false)
+      }
+    }).catch(() => setChecking(false))
+  }, [navigate])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -30,6 +37,7 @@ export default function SetupPage() {
     setLoading(true)
     try {
       const res = await api.post('/auth/setup', { name, email, password })
+      invalidateCache('/auth/setup-status')
       await login(res.data.access_token)
       navigate('/dashboard', { replace: true })
     } catch (err: unknown) {

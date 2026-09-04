@@ -5,7 +5,7 @@ import api from '../lib/api'
 import { cachedGet } from '../lib/apiCache'
 import { readHoldingsCache, writeHoldingsCache, readTTL, writeTTL } from '../lib/holdingsCache'
 import { humanize, fmtMoney, fmtMajor, fmtQty, fmtDisplayDate } from '../lib/format'
-import { xirr } from '../lib/finance'
+import { xirr, netQtyHeld } from '../lib/finance'
 import SearchSelect from '../components/SearchSelect'
 import DatePicker from '../components/DatePicker'
 
@@ -167,22 +167,22 @@ function buildMetrics(hs: Holding[], pairs: PairData[], prices: PriceStatus[]): 
 
     // Open buy lots for cost basis
     const openBuys = lots.filter(l => l.transaction_type === 'buy' && parseFloat(l.remaining_quantity ?? '0') > 0)
-    let qtyHeld = 0
     let costBasisMinor = 0
     for (const lot of openBuys) {
       const rem = parseFloat(lot.remaining_quantity ?? '0')
       const price = parseFloat(lot.price_per_unit)
-      qtyHeld += rem
       costBasisMinor += rem * price
     }
+    // Buys minus sells, so an over-sold holding reads negative instead of clamping to zero.
+    const qtyHeld = netQtyHeld(lots)
     const costBasisMajor = costBasisMinor / divisor
     const avgBuyMajor = qtyHeld > 0 ? (costBasisMinor / qtyHeld) / divisor : 0
 
     // Current value
     let currentValueMajor: number | null = null
-    if (h.update_mode === 'api' && currentPriceMajor !== null && qtyHeld > 0) {
+    if (h.update_mode === 'api' && currentPriceMajor !== null && qtyHeld !== 0) {
       currentValueMajor = qtyHeld * currentPriceMajor
-    } else if (h.locked_unit_cost !== null && qtyHeld > 0) {
+    } else if (h.locked_unit_cost !== null && qtyHeld !== 0) {
       // price is locked (e.g. bank_balance: 1 unit = 1 major currency unit)
       currentValueMajor = qtyHeld * h.locked_unit_cost
     } else if (h.update_mode === 'manual' && values.length > 0) {
@@ -246,7 +246,7 @@ function buildMetrics(hs: Holding[], pairs: PairData[], prices: PriceStatus[]): 
   })
 }
 
-interface Member { id: string; name: string }
+interface Member { id: string; name: string; access_level: string }
 
 
 const BLANK_ADD = { asset_id: '', transaction_type: 'buy', quantity: '', price: '', date: '', notes: '' }
@@ -321,6 +321,7 @@ export default function Holdings() {
   const [addForm, setAddForm]   = useState({ ...BLANK_ADD })
   const [addError, setAddError] = useState<string | null>(null)
   const [adding, setAdding]     = useState(false)
+  const [forUser, setForUser]   = useState<{ id: string; label: string }>({ id: '', label: 'Me' })
 
   const [valModal, setValModal]     = useState<Holding | null>(null)
   const [valForm, setValForm]       = useState({ ...BLANK_VAL })
@@ -409,7 +410,9 @@ export default function Holdings() {
   useEffect(() => {
     async function init() {
       const cachedUid     = localStorage.getItem('sch_uid')
-      const cachedMembers = readTTL<Member[]>('sch_members', 30 * 60 * 1000)
+      const rawMembers    = readTTL<Member[]>('sch_members', 30 * 60 * 1000)
+      // Invalidate if cached members are missing access_level (pre-feature cache)
+      const cachedMembers = rawMembers?.every(m => 'access_level' in m) ? rawMembers : null
       const cachedAssets  = readTTL<Asset[]>('sch_assets',  30 * 60 * 1000)
 
       let uid: string
@@ -549,19 +552,78 @@ export default function Holdings() {
   const lockedCost = addAsset?.locked_unit_cost ?? null
   const usesLots   = !isManual || lockedCost !== null
   const existingHolding = holdings.find(h => h.asset_id === addForm.asset_id && h.status === 'active')
+  const editMembers = members.filter(m => m.access_level === 'edit')
+
+  async function handleSetBalance() {
+    if (!addForm.quantity || !addForm.date) { setAddError('Amount and date are required'); return }
+    setAddError(null); setAdding(true)
+    const targetId = forUser.id || myId
+    const targetLabel = forUser.label
+    try {
+      let hid: string
+      if (targetId === myId && existingHolding) {
+        hid = existingHolding.id
+      } else {
+        try {
+          const hRes = await api.post('/holdings', { asset_id: addForm.asset_id, ...(targetId !== myId ? { for_user_id: targetId } : {}) })
+          hid = hRes.data.holding.id
+        } catch (err: any) {
+          if (err?.response?.status === 409 && err?.response?.data?.holding_id) {
+            hid = err.response.data.holding_id
+          } else { throw err }
+        }
+      }
+      await api.post(`/holdings/${hid}/seed-balance`, {
+        target_balance: parseFloat(addForm.quantity),
+        date: addForm.date,
+        notes: addForm.notes || undefined,
+      })
+      const [freshH, freshP, freshLots, freshValues] = await Promise.all([
+        api.get(`/holdings${targetId !== myId ? `?forUserId=${targetId}` : ''}`),
+        api.get(`/assets/prices${targetId !== myId ? `?forUserId=${targetId}` : ''}`),
+        api.get(`/holdings/lots/bulk${targetId !== myId ? `?forUserId=${targetId}` : ''}`),
+        api.get(`/holdings/values/bulk${targetId !== myId ? `?forUserId=${targetId}` : ''}`),
+      ])
+      const holdingList = freshH.data.holdings as Holding[]
+      const lots        = freshLots.data.lots as (Lot & { holding_id: string })[]
+      const values      = freshValues.data.values as (HoldingValue & { holding_id: string })[]
+      writeHoldingsCache(targetId, { holdings: holdingList, lots, values })
+      const hs    = holdingList.map(h => ({ ...h, owner_label: targetLabel }))
+      const ps    = freshP.data.prices as PriceStatus[]
+      const pairs = buildPairs(hs, lots, values)
+      if (targetId === myId) {
+        holdingsRef.current = hs; pairsRef.current = pairs
+        setHoldings(hs); setPrices(ps)
+        setTxRows(buildRowsFromPairs(hs, pairs))
+        setTimeout(() => setMetrics(buildMetrics(hs, pairs, ps)), 0)
+      }
+      setAddForm({ ...BLANK_ADD }); setShowAdd(false); setForUser({ id: '', label: 'Me' })
+      setViewMode(targetId === myId ? 'me' : targetId)
+    } catch (err: any) {
+      setAddError(err?.response?.data?.error ?? 'Failed to set balance')
+    } finally { setAdding(false) }
+  }
 
   async function handleAdd(e: React.FormEvent) {
     e.preventDefault(); setAddError(null); setAdding(true)
+    const targetId = forUser.id || myId
+    const targetLabel = forUser.label
     try {
       let hid: string
       let dec: number
 
-      if (existingHolding) {
+      if (targetId === myId && existingHolding) {
         hid = existingHolding.id
         dec = existingHolding.currency_decimals
       } else {
-        const hRes = await api.post('/holdings', { asset_id: addForm.asset_id })
-        hid = hRes.data.holding.id
+        try {
+          const hRes = await api.post('/holdings', { asset_id: addForm.asset_id, ...(targetId !== myId ? { for_user_id: targetId } : {}) })
+          hid = hRes.data.holding.id
+        } catch (err: any) {
+          if (err?.response?.status === 409 && err?.response?.data?.holding_id) {
+            hid = err.response.data.holding_id
+          } else { throw err }
+        }
         const hDetail = await api.get(`/holdings/${hid}`)
         dec = hDetail.data.holding.currency_decimals
       }
@@ -585,24 +647,26 @@ export default function Holdings() {
       }
 
       const [freshH, freshP, freshLots, freshValues] = await Promise.all([
-        api.get('/holdings'),
-        api.get('/assets/prices'),
-        api.get('/holdings/lots/bulk'),
-        api.get('/holdings/values/bulk'),
+        api.get(`/holdings${targetId !== myId ? `?forUserId=${targetId}` : ''}`),
+        api.get(`/assets/prices${targetId !== myId ? `?forUserId=${targetId}` : ''}`),
+        api.get(`/holdings/lots/bulk${targetId !== myId ? `?forUserId=${targetId}` : ''}`),
+        api.get(`/holdings/values/bulk${targetId !== myId ? `?forUserId=${targetId}` : ''}`),
       ])
-      const holdings = freshH.data.holdings as Holding[]
-      const lots     = freshLots.data.lots as (Lot & { holding_id: string })[]
-      const values   = freshValues.data.values as (HoldingValue & { holding_id: string })[]
-      writeHoldingsCache(myId, { holdings, lots, values })
-      const hs = holdings.map(h => ({ ...h, owner_label: 'Me' }))
-      const ps = freshP.data.prices as PriceStatus[]
+      const holdingList = freshH.data.holdings as Holding[]
+      const lots        = freshLots.data.lots as (Lot & { holding_id: string })[]
+      const values      = freshValues.data.values as (HoldingValue & { holding_id: string })[]
+      writeHoldingsCache(targetId, { holdings: holdingList, lots, values })
+      const hs   = holdingList.map(h => ({ ...h, owner_label: targetLabel }))
+      const ps   = freshP.data.prices as PriceStatus[]
       const pairs = buildPairs(hs, lots, values)
-      holdingsRef.current = hs
-      pairsRef.current    = pairs
-      setHoldings(hs); setPrices(ps)
-      setTxRows(buildRowsFromPairs(hs, pairs))
-      setTimeout(() => setMetrics(buildMetrics(hs, pairs, ps)), 0)
-      setAddForm({ ...BLANK_ADD }); setShowAdd(false)
+      if (targetId === myId) {
+        holdingsRef.current = hs; pairsRef.current = pairs
+        setHoldings(hs); setPrices(ps)
+        setTxRows(buildRowsFromPairs(hs, pairs))
+        setTimeout(() => setMetrics(buildMetrics(hs, pairs, ps)), 0)
+      }
+      setAddForm({ ...BLANK_ADD }); setShowAdd(false); setForUser({ id: '', label: 'Me' })
+      setViewMode(targetId === myId ? 'me' : targetId)
     } catch (err: any) {
       setAddError(err?.response?.data?.error ?? 'Failed to add')
     } finally { setAdding(false) }
@@ -716,7 +780,7 @@ export default function Holdings() {
     if (!sortCol) return activeMetrics
     function val(m: PositionMetrics): number | null {
       switch (sortCol) {
-        case 'qtyHeld':       return m.qtyHeld > 0 ? m.qtyHeld : null
+        case 'qtyHeld':       return m.qtyHeld !== 0 ? m.qtyHeld : null
         case 'avgBuy':        return m.avgBuyMajor > 0 ? m.avgBuyMajor : null
         case 'marketLatest':  return m.currentPriceMajor ?? m.currentValueMajor
         case 'invested':      return m.costBasisMajor > 0 ? m.costBasisMajor : null
@@ -756,7 +820,7 @@ export default function Holdings() {
           <h1 style={S.heading}>Holdings</h1>
           <p style={S.sub}>{holdings.length} positions{txRows.length > 0 ? ` · ${txRows.length} transactions` : ''}</p>
         </div>
-        <button style={S.btnGold} onClick={() => { setShowAdd(s => !s); setAddError(null) }}>
+        <button style={S.btnGold} onClick={() => { setShowAdd(s => !s); setAddError(null); setForUser({ id: '', label: 'Me' }) }}>
           {showAdd ? 'Cancel' : '+ Record'}
         </button>
       </div>
@@ -784,6 +848,20 @@ export default function Holdings() {
         <div style={S.addBox}>
           <div style={S.addTitle}>Record Transaction</div>
           <form onSubmit={handleAdd}>
+            {editMembers.length > 0 && (
+              <div style={{ marginBottom: 12 }}>
+                <div style={{ ...S.label, marginBottom: 6 }}>Record for</div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {[{ id: '', label: 'Me' }, ...editMembers.map(m => ({ id: m.id, label: m.name }))].map(u => (
+                    <button key={u.id || 'me'} type="button"
+                      style={{ ...S.viewBtn, ...(forUser.id === u.id ? S.viewBtnOn : {}) }}
+                      onClick={() => setForUser({ id: u.id, label: u.label })}>
+                      {u.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <div style={S.addGrid}>
               <label style={S.label}>
                 Asset
@@ -838,10 +916,15 @@ export default function Holdings() {
             </div>
             {addError && <div style={S.err}>{addError}</div>}
             {addAsset && (
-              <div style={{ marginTop: 14 }}>
+              <div style={{ marginTop: 14, display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                 <button type="submit" style={S.btnGold} disabled={adding}>
                   {adding ? 'Saving...' : 'Save'}
                 </button>
+                {addAsset.data_type === 'bank_balance' && (
+                  <button type="button" style={S.btnOutline} disabled={adding} onClick={handleSetBalance}>
+                    {adding ? 'Saving...' : 'Set Balance'}
+                  </button>
+                )}
               </div>
             )}
           </form>
@@ -1108,7 +1191,7 @@ export default function Holdings() {
 
                       {/* Qty Held */}
                       <td style={{ ...S.mtd, textAlign: 'right', fontFamily: 'monospace' }}>
-                        {(isApi || (rowLockedCost !== null && m.dataType !== 'bank_balance')) && m.qtyHeld > 0 ? fmtQty(m.qtyHeld) : <span style={S.dash}>-</span>}
+                        {(isApi || (rowLockedCost !== null && m.dataType !== 'bank_balance')) && m.qtyHeld !== 0 ? fmtQty(m.qtyHeld) : <span style={S.dash}>-</span>}
                       </td>
 
                       {/* Avg Buy */}
@@ -1387,7 +1470,8 @@ const S: Record<string, React.CSSProperties> = {
   chip:      { borderRadius: 4, padding: '2px 8px', fontSize: 11, fontWeight: 600 },
   empty:     { padding: 40, color: '#4A4F5E', fontSize: 13 },
 
-  btnGold:   { background: '#C9973A', border: 'none', borderRadius: 6, color: '#0D1117', fontSize: 13, fontWeight: 600, padding: '8px 18px', cursor: 'pointer', fontFamily: 'inherit' },
+  btnGold:    { background: '#C9973A', border: 'none', borderRadius: 6, color: '#0D1117', fontSize: 13, fontWeight: 600, padding: '8px 18px', cursor: 'pointer', fontFamily: 'inherit' },
+  btnOutline: { background: 'transparent', border: '1px solid #C9973A', borderRadius: 6, color: '#C9973A', fontSize: 13, fontWeight: 600, padding: '8px 18px', cursor: 'pointer', fontFamily: 'inherit' },
   updateBtn: { marginTop: 5, background: 'none', border: '1px solid #2A3444', borderRadius: 4, color: '#6B7A90', fontSize: 11, padding: '2px 8px', cursor: 'pointer', fontFamily: 'inherit' },
 
   overlay:   { position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', zIndex: 300, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 },

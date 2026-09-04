@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import api from '../lib/api'
 import { useAuth } from '../context/AuthContext'
 import { readHoldingsCache, writeHoldingsCache, readTTL, writeTTL } from '../lib/holdingsCache'
-import { xirr } from '../lib/finance'
+import { xirr, netQtyHeld } from '../lib/finance'
 import { humanize, fmtMajor, fmtQty, fmtDisplayDate } from '../lib/format'
 import PageLoader from '../components/PageLoader'
 
@@ -89,16 +89,18 @@ function buildMetrics(hs: Holding[], pairs: PairData[], prices: PriceStatus[]): 
       currentPriceMajor = ps?.price ? parseFloat(ps.price) : null
     }
     const openBuys = lots.filter(l => l.transaction_type === 'buy' && parseFloat(l.remaining_quantity ?? '0') > 0)
-    let qtyHeld = 0, costBasisMinor = 0
+    let costBasisMinor = 0
     for (const lot of openBuys) {
       const rem = parseFloat(lot.remaining_quantity ?? '0'); const price = parseFloat(lot.price_per_unit)
-      qtyHeld += rem; costBasisMinor += rem * price
+      costBasisMinor += rem * price
     }
+    // Buys minus sells, so an over-sold holding reads negative instead of clamping to zero.
+    const qtyHeld = netQtyHeld(lots)
     const costBasisMajor = costBasisMinor / divisor
     let currentValueMajor: number | null = null
-    if (h.update_mode === 'api' && currentPriceMajor !== null && qtyHeld > 0) {
+    if (h.update_mode === 'api' && currentPriceMajor !== null && qtyHeld !== 0) {
       currentValueMajor = qtyHeld * currentPriceMajor
-    } else if (h.locked_unit_cost !== null && qtyHeld > 0) {
+    } else if (h.locked_unit_cost !== null && qtyHeld !== 0) {
       currentValueMajor = qtyHeld * h.locked_unit_cost
     } else if (h.update_mode === 'manual' && values.length > 0) {
       currentValueMajor = parseFloat(values[0].value) / divisor
@@ -293,7 +295,21 @@ export default function Dashboard() {
           allUids.forEach((u, i) => {
             const prices = priceResults[i].data.prices as PriceStatus[]
             writeTTL(`sch_pr_${u}`, prices)
-            if (updated[u]) updated[u] = { ...updated[u], prices }
+            if (updated[u]) {
+              updated[u] = { ...updated[u], prices }
+            } else {
+              // This user was absent from the initial cache-seeded state because
+              // sch_members had expired on a cold boot, so the initial useState
+              // only knew about self. Build a full entry from the (present)
+              // holdings cache so the member's holdings AND prices both land in
+              // state - otherwise the member contributes Invested but no Current
+              // Value, understating family totals until a remount.
+              const cache = caches[i].cache!
+              const holdings  = cache.holdings as Holding[]
+              const allLots   = cache.lots as (Lot & { holding_id: string })[]
+              const allValues = cache.values as (HoldingValue & { holding_id: string })[]
+              updated[u] = { holdings, allLots, allValues, prices, pairs: buildPairs(holdings, allLots, allValues) }
+            }
           })
           return updated
         })
